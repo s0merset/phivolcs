@@ -8,3 +8,5 @@ RUN pip install --no-cache-dir \
     beautifulsoup4 \
     confluent_kafka \
     pandas
+    selenium
+

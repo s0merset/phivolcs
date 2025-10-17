@@ -1,3 +1,5 @@
+version: '3.8'
+
 services:
 
   # Zookeeper for Kafka coordination
@@ -21,8 +23,14 @@ services:
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+
+      # Multiple listeners for internal (docker) and external (host) clients
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # Required replication configs for single-broker
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
@@ -40,6 +48,24 @@ services:
       APPLICATION_SECRET: "randomsecret"
     restart: unless-stopped
 
+  # Confluent Control Center UI for Kafka topics/monitoring
+  control-center:
+    image: confluentinc/cp-enterprise-control-center:7.4.0
+    container_name: control-center
+    depends_on:
+      - kafka
+      - zookeeper
+    ports:
+      - "9021:9021"
+    environment:
+      CONTROL_CENTER_BOOTSTRAP_SERVERS: kafka:9092
+      CONTROL_CENTER_ZOOKEEPER_CONNECT: zookeeper:2181
+      CONTROL_CENTER_REPLICATION_FACTOR: 1
+      CONTROL_CENTER_MONITORING_INTERCEPTOR_TOPIC_PARTITIONS: 1
+      CONTROL_CENTER_INTERNAL_TOPICS_PARTITIONS: 1
+      CONFLUENT_METRICS_TOPIC_REPLICATION: 1
+      PORT: 9021
+
   # Cassandra NoSQL DB for storing earthquake events
   cassandra:
     image: cassandra:4.1
@@ -52,7 +78,7 @@ services:
       CASSANDRA_CLUSTER_NAME: "EarthquakeCluster"
       CASSANDRA_START_RPC: "true"
 
-  # Spark Master for running Spark jobs
+  # Spark Master
   spark-master:
     image: apache/spark:4.1.0-preview2-scala2.13-java21-python3-r-ubuntu
     container_name: spark-master
@@ -66,7 +92,7 @@ services:
       - "7077:7077"   # Spark master port
       - "8080:8080"   # Spark master UI
 
-  # Spark Worker connects to Spark Master
+  # Spark Worker
   spark-worker:
     image: apache/spark:4.1.0-preview2-scala2.13-java21-python3-r-ubuntu
     container_name: spark-worker
@@ -79,6 +105,7 @@ services:
     ports:
       - "8081:8081"   # Spark worker UI
 
+  # Airflow Webserver
   airflow-webserver:
     build:
       context: ./airflow
@@ -99,9 +126,10 @@ services:
       - ./airflow/logs:/opt/airflow/logs
       - ./airflow/plugins:/opt/airflow/plugins
     ports:
-      - "8080:8080"
+      - "8082:80"   # Changed to avoid Spark UI port conflict
     command: webserver
 
+  # Airflow Scheduler
   airflow-scheduler:
     build:
       context: ./airflow
@@ -120,6 +148,7 @@ services:
       - ./airflow/plugins:/opt/airflow/plugins
     command: scheduler
 
+  # Airflow Init (DB + Admin user)
   airflow-init:
     build:
       context: ./airflow
@@ -141,8 +170,7 @@ services:
           --email admin@example.com
     volumes:
       - ./airflow/dags:/opt/airflow/dags
-      - ./airflow/logs:/opt/airflow/logs
-      - ./airflow/plugins:/opt/airflow/plugins
 
 volumes:
   cassandra_data:
+
