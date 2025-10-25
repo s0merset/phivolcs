@@ -32,7 +32,6 @@ services:
       - zookeeper
     ports:
       - "9092:9092"
-      - "29092:29092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -76,6 +75,8 @@ services:
   cassandra:
     image: cassandra:4.1
     container_name: cassandra
+    networks:
+      - app-network
     ports:
       - "9042:9042"
     volumes:
@@ -183,3 +184,7 @@ volumes:
   cassandra_data:
   postgres_data:
   spark_data:
+
+networks:
+  app-network:
+    external: true

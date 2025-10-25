@@ -25,19 +25,21 @@ default_args = {
 
 def scrape_and_publish_to_kafka(**context):
     website = 'https://earthquake.phivolcs.dost.gov.ph/'
-    num_records = context['params'].get('num_records, 10')
+    num_records = context['params'].get('num_records', 10)  # None = all records
     kafka_topic = context['params'].get('kafka_topic', 'earthquake-data')
     bootstrap_servers = context['params'].get('bootstrap_servers', ['localhost:9092'])
+    batch_size = context['params'].get('batch_size', 100)  # Batch size for progress updates
 
-
-    # Setup Kafka Producer
+    # Setup Kafka Producer with optimizations
     print("Initializing Kafka Producer...")
     producer = KafkaProducer(
         bootstrap_servers=bootstrap_servers,
         value_serializer=lambda v: json.dumps(v).encode('utf-8'),
         key_serializer=lambda v: v.encode('utf-8') if v else None,
         acks='all',
-        retries=3
+        retries=3,
+        linger_ms=10,  # Batch messages for 10ms for efficiency
+        compression_type='gzip'  # Compress data for faster transmission
     )
 
     # Setup Chrome Options for containerized environment
@@ -53,6 +55,7 @@ def scrape_and_publish_to_kafka(**context):
     driver = webdriver.Chrome(options=options)
 
     earthquake_data = []
+    published_count = 0
 
     try:
         # Navigate to website
@@ -60,88 +63,114 @@ def scrape_and_publish_to_kafka(**context):
         driver.get(website)
         
         # Wait for page to load
-        wait = WebDriverWait(driver, 15)
         print("Waiting for Earthquake Data to Load...")
         time.sleep(5)
 
+        # Use JavaScript to extract data (avoids stale element issues)
+        print("Extracting earthquake data using JavaScript...")
+        
+        script = """
+        const rows = document.querySelectorAll('table tbody tr');
+        const data = [];
+        
+        rows.forEach((row) => {
+            const cells = row.querySelectorAll('td');
+            if (cells.length >= 6) {
+                data.push({
+                    date_time: cells[0].textContent.trim().replace(/\\s+/g, ' '),
+                    latitude: cells[1].textContent.trim(),
+                    longitude: cells[2].textContent.trim(),
+                    depth: cells[3].textContent.trim(),
+                    magnitude: cells[4].textContent.trim(),
+                    location: cells[5].textContent.trim().replace(/\\s+/g, ' ')
+                });
+            }
+        });
+        
+        return data;
+        """
+        
+        raw_data = driver.execute_script(script)
+        total_found = len(raw_data)
+        print(f"Found {total_found} earthquake records")
+        
+        # Limit to specified number of records (or scrape all if None)
+        if num_records is not None:
+            raw_data = raw_data[:num_records]
+            print(f"Limiting to {num_records} records")
+        else:
+            print(f"Processing ALL {total_found} records...")
+        
+        total_to_process = len(raw_data)
+        
+        # Process and publish to Kafka with batching
+        for i, raw_record in enumerate(raw_data, 1):
+            try:
+                record = {
+                    'timestamp': datetime.now().isoformat(),
+                    'record_id': f"eq_{int(time.time())}_{i}",
+                    'date_time': raw_record['date_time'],
+                    'latitude': raw_record['latitude'],
+                    'longitude': raw_record['longitude'],
+                    'depth': raw_record['depth'],
+                    'magnitude': raw_record['magnitude'],
+                    'location': ' '.join(raw_record['location'].split()),  # Clean extra whitespace
+                    'source': website,
+                    'scraped_at': datetime.now().isoformat(),
+                    'dag_run_id': context['run_id']
+                }
 
-        # Find earthquake records table
-        try:
-            rows = driver.find_elements(By.CSS_SELECTOR, "table tbody tr")
-            if not rows:
-                rows = driver.find_elements(By.CSS_SELECTOR, ".earthquake-list tr")
-            if not rows:
-                rows = driver.find_elements(By.XPATH, "//table//tr")
+                earthquake_data.append(record)
 
-            print(f"Found {len(rows)} rows in table")
-            
-            # Limit to specified number of records
-            rows = rows[:num_records]
-            
-            for i, row in enumerate(rows, 1):
-                try:
-                    cells = row.find_elements(By.TAG_NAME, "td")
-                    if len(cells) >= 4:
-                        record = {
-                            'timestamp': datetime.now().isoformat(),
-                            'record_id': f"eq_{int(time.time())}_{i}",
-                            'date_time': cells[0].text.strip(),
-                            'latitude': cells[1].text.strip(),
-                            'longitude': cells[2].text.strip(),
-                            'depth': cells[3].text.strip(),
-                            'magnitude': cells[4].text.strip(),
-                            'location': cells[5].text.strip(),
-                            'source': website,
-                            'scraped_at': datetime.now().isoformat(),
-                            'dag_run_id': context['run_id']
-                        }
+                # Publish to Kafka asynchronously (don't wait for each)
+                producer.send(
+                    kafka_topic,
+                    key=record['record_id'],
+                    value=record
+                )
+                
+                published_count += 1
+                
+                # Flush and show progress every batch_size records
+                if i % batch_size == 0:
+                    producer.flush()
+                    percentage = (i / total_to_process) * 100
+                    print(f"📤 Published {i}/{total_to_process} records ({percentage:.1f}%)")
 
-                        earthquake_data.append(record)
+            except Exception as e:
+                print(f"⚠️  Error processing record {i}: {e}")
+                continue
 
-                        # Publish to Kafka
-                        print(f"Publishing record {i} to Kafka topic '{kafka_topic}'...")
-                        future = producer.send(
-                            kafka_topic,
-                            key=record['record_id'],
-                            value=record
-                        )
-                        
-                        # Wait for confirmation
-                        try:
-                            record_metadata = future.get(timeout=10)
-                            print(f"Record {i} published to partition {record_metadata.partition} at offset {record_metadata.offset}")
-                        except Exception as e:
-                            print(f"Failed to publish record {i}: {e}")
-                            raise
+        # Final flush to ensure all messages are sent
+        producer.flush()
+        
+        print(f"\n{'='*80}")
+        print(f"✅ Successfully scraped and published {published_count} records to Kafka")
+        print(f"📊 Success rate: {(published_count/total_to_process)*100:.1f}%")
+        print(f"{'='*80}\n")
 
-                except Exception as e:
-                    print(f"Error processing row {i}: {e}")
-                    continue
-
-
-            # Flush
-            producer.flush()
-            print(f"Successfully scraped and published {len(earthquake_data)} records to Kafka")
-
-            # Push data count 
-            context['task_instance'].xcom_push(key='records_count', value=len(earthquake_data))
+        # Push data count to XCom (don't push all records if too many)
+        context['task_instance'].xcom_push(key='records_count', value=len(earthquake_data))
+        
+        # Only push records if reasonable size (< 1000)
+        if len(earthquake_data) < 1000:
             context['task_instance'].xcom_push(key='records', value=earthquake_data)
+        else:
+            print(f"⚠️  Skipping XCom push of {len(earthquake_data)} records (too large)")
 
-            return earthquake_data
-
-        except Exception as e:
-            print(f"Error finding earthquake data: {e}")
-            raise
-
+        return earthquake_data
 
     except Exception as e:
-        print(f"Error during scraping data: {e}")
+        print(f"❌ Error during scraping: {e}")
+        import traceback
+        traceback.print_exc()
         raise
 
     finally:
-        print("Closing browser and KafkaProducer")
+        print("🧹 Closing browser and KafkaProducer...")
         driver.quit()
         producer.close()
+        print("✅ Cleanup complete")
 
 
 def validate_data(**context):
