@@ -25,24 +25,24 @@ default_args = {
 
 def scrape_and_publish_to_kafka(**context):
     website = 'https://earthquake.phivolcs.dost.gov.ph/'
-    num_records = context['params'].get('num_records', 10)  # None = all records
+    num_records = context['params'].get('num_records', 10)
     kafka_topic = context['params'].get('kafka_topic', 'earthquake-data')
     bootstrap_servers = context['params'].get('bootstrap_servers', ['localhost:9092'])
-    batch_size = context['params'].get('batch_size', 100)  # Batch size for progress updates
+    batch_size = context['params'].get('batch_size', 100)
 
-    # Setup Kafka Producer with optimizations
     print("Initializing Kafka Producer...")
     producer = KafkaProducer(
         bootstrap_servers=bootstrap_servers,
         value_serializer=lambda v: json.dumps(v).encode('utf-8'),
         key_serializer=lambda v: v.encode('utf-8') if v else None,
         acks='all',
-        retries=3,
-        linger_ms=10,  # Batch messages for 10ms for efficiency
-        compression_type='gzip'  # Compress data for faster transmission
+        retries=5,
+        linger_ms=10,
+        batch_size=32768,
+        compression_type='gzip'
     )
 
-    # Setup Chrome Options for containerized environment
+    # Chrome driver setup
     options = Options()
     options.add_argument('--headless')
     options.add_argument('--no-sandbox')
@@ -50,7 +50,6 @@ def scrape_and_publish_to_kafka(**context):
     options.add_argument('--disable-gpu')
     options.add_argument('--window-size=1920,1080')
 
-    # Initialize Driver
     print("Starting Chrome browser...")
     driver = webdriver.Chrome(options=options)
 
@@ -58,21 +57,14 @@ def scrape_and_publish_to_kafka(**context):
     published_count = 0
 
     try:
-        # Navigate to website
-        print(f"Navigating to {website}...")
         driver.get(website)
-        
-        # Wait for page to load
         print("Waiting for Earthquake Data to Load...")
         time.sleep(5)
 
-        # Use JavaScript to extract data (avoids stale element issues)
         print("Extracting earthquake data using JavaScript...")
-        
         script = """
         const rows = document.querySelectorAll('table tbody tr');
         const data = [];
-        
         rows.forEach((row) => {
             const cells = row.querySelectorAll('td');
             if (cells.length >= 6) {
@@ -86,73 +78,62 @@ def scrape_and_publish_to_kafka(**context):
                 });
             }
         });
-        
         return data;
         """
-        
         raw_data = driver.execute_script(script)
         total_found = len(raw_data)
         print(f"Found {total_found} earthquake records")
-        
-        # Limit to specified number of records (or scrape all if None)
+
         if num_records is not None:
             raw_data = raw_data[:num_records]
             print(f"Limiting to {num_records} records")
         else:
             print(f"Processing ALL {total_found} records...")
-        
+
         total_to_process = len(raw_data)
-        
-        # Process and publish to Kafka with batching
+
+        # Process and publish
         for i, raw_record in enumerate(raw_data, 1):
+            record = {
+                'timestamp': datetime.now().isoformat(),
+                'record_id': f"eq_{int(time.time())}_{i}",
+                'date_time': raw_record['date_time'],
+                'latitude': raw_record['latitude'],
+                'longitude': raw_record['longitude'],
+                'depth': raw_record['depth'],
+                'magnitude': raw_record['magnitude'],
+                'location': ' '.join(raw_record['location'].split()),
+                'source': website,
+                'scraped_at': datetime.now().isoformat(),
+                'dag_run_id': context['run_id']
+            }
+            earthquake_data.append(record)
+
             try:
-                record = {
-                    'timestamp': datetime.now().isoformat(),
-                    'record_id': f"eq_{int(time.time())}_{i}",
-                    'date_time': raw_record['date_time'],
-                    'latitude': raw_record['latitude'],
-                    'longitude': raw_record['longitude'],
-                    'depth': raw_record['depth'],
-                    'magnitude': raw_record['magnitude'],
-                    'location': ' '.join(raw_record['location'].split()),  # Clean extra whitespace
-                    'source': website,
-                    'scraped_at': datetime.now().isoformat(),
-                    'dag_run_id': context['run_id']
-                }
-
-                earthquake_data.append(record)
-
-                # Publish to Kafka asynchronously (don't wait for each)
-                producer.send(
-                    kafka_topic,
-                    key=record['record_id'],
-                    value=record
+                # Serialize key explicitly
+                key = str(record['record_id'])
+                producer.send(kafka_topic, key=key, value=record).add_errback(
+                    lambda exc: print(f"⚠️  Kafka send error for {key}: {exc}")
                 )
-                
                 published_count += 1
-                
-                # Flush and show progress every batch_size records
-                if i % batch_size == 0:
-                    producer.flush()
-                    percentage = (i / total_to_process) * 100
-                    print(f"📤 Published {i}/{total_to_process} records ({percentage:.1f}%)")
-
             except Exception as e:
-                print(f"⚠️  Error processing record {i}: {e}")
-                continue
+                print(f"⚠️  Error sending record {i}: {type(e).__name__} - {e}")
 
-        # Final flush to ensure all messages are sent
+            # Flush every batch
+            if i % batch_size == 0:
+                producer.flush()
+                print(f"📤 Published {i}/{total_to_process} records")
+
+        # Final flush
         producer.flush()
-        
+
         print(f"\n{'='*80}")
         print(f"✅ Successfully scraped and published {published_count} records to Kafka")
         print(f"📊 Success rate: {(published_count/total_to_process)*100:.1f}%")
         print(f"{'='*80}\n")
 
-        # Push data count to XCom (don't push all records if too many)
+        # Push XComs
         context['task_instance'].xcom_push(key='records_count', value=len(earthquake_data))
-        
-        # Only push records if reasonable size (< 1000)
         if len(earthquake_data) < 1000:
             context['task_instance'].xcom_push(key='records', value=earthquake_data)
         else:
@@ -161,7 +142,7 @@ def scrape_and_publish_to_kafka(**context):
         return earthquake_data
 
     except Exception as e:
-        print(f"❌ Error during scraping: {e}")
+        print(f"❌ Error during scraping: {type(e).__name__} - {e}")
         import traceback
         traceback.print_exc()
         raise
